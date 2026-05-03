@@ -1,0 +1,1036 @@
+
+
+
+// ============================================================
+// HABIT TRACKER — Production-Grade React Application
+// Architecture: Custom hooks + Repository pattern + Component tree
+// Persistence: localStorage with versioned schema
+// ============================================================
+
+import { useState, useEffect, useCallback, useMemo } from “react”;
+
+// ─────────────────────────────────────────────
+// DESIGN TOKENS
+// ─────────────────────────────────────────────
+const T = {
+bg:       “#080c14”,
+surface:  “#0f1623”,
+card:     “#141d2e”,
+border:   “rgba(255,255,255,0.06)”,
+borderHi: “rgba(255,255,255,0.12)”,
+text:     “#e8edf5”,
+muted:    “#4a5568”,
+dim:      “#2d3748”,
+font:     “‘DM Serif Display’, Georgia, serif”,
+mono:     “‘JetBrains Mono’, ‘Courier New’, monospace”,
+radius:   { sm: 8, md: 14, lg: 20, xl: 28 },
+shadow:   “0 8px 32px rgba(0,0,0,0.4)”,
+};
+
+const CATEGORIES = [
+{ id: “salud”,      label: “Salud”,      color: “#10d9a0”, icon: “💚” },
+{ id: “mente”,      label: “Mente”,      color: “#6ee7f7”, icon: “🧠” },
+{ id: “fitness”,    label: “Fitness”,    color: “#f97316”, icon: “🔥” },
+{ id: “productiv”,  label: “Productividad”, color: “#a78bfa”, icon: “⚡” },
+{ id: “social”,     label: “Social”,     color: “#f472b6”, icon: “🤝” },
+{ id: “otros”,      label: “Otros”,      color: “#fbbf24”, icon: “✨” },
+];
+
+const EMOJIS = [“🏃”,“📚”,“💧”,“🧘”,“🍎”,“💪”,“🎯”,“🛌”,“✍️”,“🎨”,“🧹”,“🌿”,“🎸”,“🏊”,“🚴”,“🍵”,“🧪”,“📝”];
+
+// ─────────────────────────────────────────────
+// UTILITY FUNCTIONS
+// ─────────────────────────────────────────────
+const dateKey    = (d = new Date()) => d.toISOString().split(“T”)[0];
+const todayKey   = () => dateKey();
+const addDays    = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+const parseDate  = (s) => new Date(s + “T12:00:00”);
+
+function getLast365Days() {
+return Array.from({ length: 365 }, (_, i) => {
+return dateKey(addDays(new Date(), -(364 - i)));
+});
+}
+
+function getLast7Days() {
+return Array.from({ length: 7 }, (_, i) => dateKey(addDays(new Date(), -(6 - i))));
+}
+
+function getLast4Weeks() {
+return Array.from({ length: 28 }, (_, i) => dateKey(addDays(new Date(), -(27 - i))));
+}
+
+function computeStreak(dates) {
+if (!dates.length) return 0;
+const set = new Set(dates);
+let streak = 0;
+const cursor = new Date();
+// allow today or yesterday as starting point
+if (!set.has(dateKey(cursor))) cursor.setDate(cursor.getDate() - 1);
+while (set.has(dateKey(cursor))) {
+streak++;
+cursor.setDate(cursor.getDate() - 1);
+}
+return streak;
+}
+
+function computeLongestStreak(dates) {
+if (!dates.length) return 0;
+const sorted = […dates].sort();
+let best = 1, cur = 1;
+for (let i = 1; i < sorted.length; i++) {
+const prev = parseDate(sorted[i - 1]);
+const curr = parseDate(sorted[i]);
+const diff = (curr - prev) / 86400000;
+if (diff === 1) { cur++; best = Math.max(best, cur); }
+else if (diff > 1) cur = 1;
+}
+return best;
+}
+
+function weeklyCompletion(dates, weeklyGoal) {
+const last7 = getLast7Days();
+const done = last7.filter(d => dates.includes(d)).length;
+return { done, goal: weeklyGoal, pct: Math.min(100, Math.round((done / weeklyGoal) * 100)) };
+}
+
+// ─────────────────────────────────────────────
+// REPOSITORY — localStorage persistence layer
+// ─────────────────────────────────────────────
+const SCHEMA_VERSION = 2;
+const STORE_KEY = “habittracker_pro_v2”;
+
+const Repository = {
+load() {
+try {
+const raw = localStorage.getItem(STORE_KEY);
+if (!raw) return this.defaults();
+const parsed = JSON.parse(raw);
+if (parsed.version !== SCHEMA_VERSION) return this.defaults();
+return parsed;
+} catch { return this.defaults(); }
+},
+save(state) {
+try { localStorage.setItem(STORE_KEY, JSON.stringify({ …state, version: SCHEMA_VERSION })); }
+catch (e) { console.error(”[Repository] Save failed:”, e); }
+},
+defaults() {
+return { version: SCHEMA_VERSION, habits: [], notes: {} };
+}
+};
+
+// ─────────────────────────────────────────────
+// CUSTOM HOOK — useHabitStore
+// ─────────────────────────────────────────────
+function useHabitStore() {
+const [state, setState] = useState(() => Repository.load());
+
+const persist = useCallback((updater) => {
+setState(prev => {
+const next = typeof updater === “function” ? updater(prev) : updater;
+Repository.save(next);
+return next;
+});
+}, []);
+
+const addHabit = useCallback((habitData) => {
+persist(s => ({
+…s,
+habits: […s.habits, {
+id: `h_${Date.now()}`,
+name: habitData.name,
+emoji: habitData.emoji,
+categoryId: habitData.categoryId,
+weeklyGoal: habitData.weeklyGoal,
+completedDates: [],
+createdAt: todayKey(),
+}]
+}));
+}, [persist]);
+
+const deleteHabit = useCallback((id) => {
+persist(s => ({ …s, habits: s.habits.filter(h => h.id !== id) }));
+}, [persist]);
+
+const updateHabit = useCallback((id, changes) => {
+persist(s => ({
+…s,
+habits: s.habits.map(h => h.id === id ? { …h, …changes } : h)
+}));
+}, [persist]);
+
+const toggleDate = useCallback((id, date) => {
+persist(s => ({
+…s,
+habits: s.habits.map(h => {
+if (h.id !== id) return h;
+const has = h.completedDates.includes(date);
+return {
+…h,
+completedDates: has
+? h.completedDates.filter(d => d !== date)
+: […h.completedDates, date]
+};
+})
+}));
+}, [persist]);
+
+const setNote = useCallback((date, text) => {
+persist(s => ({ …s, notes: { …s.notes, [date]: text } }));
+}, [persist]);
+
+return { state, addHabit, deleteHabit, updateHabit, toggleDate, setNote };
+}
+
+// ─────────────────────────────────────────────
+// SUB-COMPONENTS
+// ─────────────────────────────────────────────
+
+function HeatMap({ dates, color }) {
+const last365 = useMemo(() => getLast365Days(), []);
+const set = useMemo(() => new Set(dates), [dates]);
+
+const weeks = useMemo(() => {
+const chunks = [];
+for (let i = 0; i < last365.length; i += 7) chunks.push(last365.slice(i, i + 7));
+return chunks;
+}, [last365]);
+
+const monthLabels = useMemo(() => {
+const labels = [];
+let lastMonth = -1;
+weeks.forEach((week, wi) => {
+const m = parseDate(week[0]).getMonth();
+if (m !== lastMonth) { labels.push({ wi, m }); lastMonth = m; }
+});
+return labels;
+}, [weeks]);
+
+const MONTH_NAMES = [“Ene”,“Feb”,“Mar”,“Abr”,“May”,“Jun”,“Jul”,“Ago”,“Sep”,“Oct”,“Nov”,“Dic”];
+
+return (
+<div style={{ overflowX: “auto”, paddingBottom: 4 }}>
+{/* Month labels */}
+<div style={{ display: “flex”, marginLeft: 2, marginBottom: 4, position: “relative”, height: 16 }}>
+{monthLabels.map(({ wi, m }) => (
+<div key={wi} style={{
+position: “absolute”,
+left: wi * 11,
+fontSize: 9,
+color: T.muted,
+fontFamily: T.mono,
+letterSpacing: “0.05em”,
+}}>{MONTH_NAMES[m]}</div>
+))}
+</div>
+<div style={{ display: “flex”, gap: 2 }}>
+{weeks.map((week, wi) => (
+<div key={wi} style={{ display: “flex”, flexDirection: “column”, gap: 2 }}>
+{week.map(day => {
+const done = set.has(day);
+const isToday = day === todayKey();
+return (
+<div key={day} title={day} style={{
+width: 9, height: 9,
+borderRadius: 2,
+background: done ? color : T.dim,
+opacity: done ? 1 : 0.4,
+border: isToday ? `1px solid ${color}` : “none”,
+transition: “background 0.2s”,
+}} />
+);
+})}
+</div>
+))}
+</div>
+</div>
+);
+}
+
+function BarChart({ dates, color }) {
+const weeks = useMemo(() => {
+const last4 = getLast4Weeks();
+const set = new Set(dates);
+const result = [];
+for (let w = 0; w < 4; w++) {
+const slice = last4.slice(w * 7, w * 7 + 7);
+const count = slice.filter(d => set.has(d)).length;
+const label = `S-${3 - w}`;
+result.push({ label: w === 3 ? “Esta” : label, count });
+}
+return result;
+}, [dates]);
+
+const max = Math.max(…weeks.map(w => w.count), 1);
+
+return (
+<div style={{ display: “flex”, alignItems: “flex-end”, gap: 6, height: 60 }}>
+{weeks.map((w, i) => (
+<div key={i} style={{ flex: 1, display: “flex”, flexDirection: “column”, alignItems: “center”, gap: 4 }}>
+<span style={{ fontSize: 9, color: T.muted, fontFamily: T.mono }}>{w.count}</span>
+<div style={{
+width: “100%”,
+height: Math.max(4, (w.count / max) * 40),
+borderRadius: “4px 4px 0 0”,
+background: i === 3 ? color : `${color}55`,
+transition: “height 0.4s cubic-bezier(.4,0,.2,1)”,
+}} />
+<span style={{ fontSize: 9, color: T.muted, fontFamily: T.mono }}>{w.label}</span>
+</div>
+))}
+</div>
+);
+}
+
+function StatBadge({ label, value, color }) {
+return (
+<div style={{
+flex: 1,
+background: T.surface,
+borderRadius: T.radius.md,
+padding: “10px 12px”,
+border: `1px solid ${T.border}`,
+minWidth: 0,
+}}>
+<div style={{ fontSize: 18, fontWeight: “bold”, color, fontFamily: T.mono }}>{value}</div>
+<div style={{ fontSize: 10, color: T.muted, marginTop: 2, letterSpacing: “0.06em”, textTransform: “uppercase” }}>{label}</div>
+</div>
+);
+}
+
+function WeeklyGoalRing({ pct, done, goal, color }) {
+const r = 18, circ = 2 * Math.PI * r;
+const dash = (pct / 100) * circ;
+return (
+<div style={{ display: “flex”, alignItems: “center”, gap: 8 }}>
+<svg width={44} height={44}>
+<circle cx={22} cy={22} r={r} fill="none" stroke={T.dim} strokeWidth={3} />
+<circle cx={22} cy={22} r={r} fill=“none” stroke={color} strokeWidth={3}
+strokeDasharray={`${dash} ${circ}`} strokeLinecap=“round”
+transform=“rotate(-90 22 22)”
+style={{ transition: “stroke-dasharray 0.5s cubic-bezier(.4,0,.2,1)” }}
+/>
+<text x={22} y={26} textAnchor="middle" fontSize={9} fill={color} fontFamily={T.mono}>{done}/{goal}</text>
+</svg>
+<div>
+<div style={{ fontSize: 11, color: T.muted, letterSpacing: “0.08em”, textTransform: “uppercase” }}>Meta semanal</div>
+<div style={{ fontSize: 13, color: pct >= 100 ? color : T.text, fontWeight: “bold” }}>
+{pct >= 100 ? “¡Completada! 🎉” : `${pct}% logrado`}
+</div>
+</div>
+</div>
+);
+}
+
+function HabitCard({ habit, onToggle, onDelete, onEdit, expandedId, setExpandedId }) {
+const cat = CATEGORIES.find(c => c.id === habit.categoryId) || CATEGORIES[5];
+const color = cat.color;
+const today = todayKey();
+const doneToday = habit.completedDates.includes(today);
+const streak = useMemo(() => computeStreak(habit.completedDates), [habit.completedDates]);
+const longest = useMemo(() => computeLongestStreak(habit.completedDates), [habit.completedDates]);
+const weekly = useMemo(() => weeklyCompletion(habit.completedDates, habit.weeklyGoal), [habit.completedDates, habit.weeklyGoal]);
+const last7 = useMemo(() => getLast7Days(), []);
+const isExpanded = expandedId === habit.id;
+const totalDone = habit.completedDates.length;
+
+const DAY_INIT = [“D”,“L”,“M”,“X”,“J”,“V”,“S”];
+
+return (
+<div style={{
+borderRadius: T.radius.lg,
+background: T.card,
+border: `1px solid ${doneToday ? color + "35" : T.border}`,
+overflow: “hidden”,
+transition: “border-color 0.3s, box-shadow 0.3s”,
+boxShadow: doneToday ? `0 0 24px ${color}18` : “none”,
+marginBottom: 10,
+}}>
+{/* Main row */}
+<div style={{ display: “flex”, alignItems: “center”, padding: “14px 14px 12px”, gap: 12 }}>
+{/* Emoji + category dot */}
+<div style={{ position: “relative”, flexShrink: 0 }}>
+<div style={{
+width: 46, height: 46, borderRadius: T.radius.md,
+background: `${color}18`,
+border: `1.5px solid ${color}40`,
+display: “flex”, alignItems: “center”, justifyContent: “center”,
+fontSize: 22,
+}}>{habit.emoji}</div>
+<div style={{
+position: “absolute”, bottom: -2, right: -2,
+width: 10, height: 10, borderRadius: “50%”,
+background: color, border: `2px solid ${T.card}`,
+}} />
+</div>
+
+```
+    {/* Name + meta */}
+    <div style={{ flex: 1, minWidth: 0 }}>
+      <div style={{
+        fontSize: 15, fontWeight: "bold", color: T.text,
+        fontFamily: T.font, letterSpacing: "-0.2px",
+        whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis",
+      }}>{habit.name}</div>
+      <div style={{ display: "flex", gap: 8, marginTop: 3, flexWrap: "wrap" }}>
+        <span style={{ fontSize: 11, color, fontFamily: T.mono }}>🔥 {streak} días</span>
+        <span style={{ fontSize: 11, color: T.muted, fontFamily: T.mono }}>{cat.icon} {cat.label}</span>
+      </div>
+    </div>
+
+    {/* Check button */}
+    <button onClick={() => onToggle(habit.id, today)} style={{
+      width: 38, height: 38, borderRadius: T.radius.md,
+      border: `2px solid ${doneToday ? color : T.borderHi}`,
+      background: doneToday ? color : "transparent",
+      color: doneToday ? "#000" : T.muted,
+      fontSize: 16, cursor: "pointer",
+      display: "flex", alignItems: "center", justifyContent: "center",
+      transition: "all 0.2s", flexShrink: 0,
+      fontWeight: "bold",
+    }}>
+      {doneToday ? "✓" : "○"}
+    </button>
+
+    {/* Expand */}
+    <button onClick={() => setExpandedId(isExpanded ? null : habit.id)} style={{
+      background: "none", border: "none", color: T.muted,
+      fontSize: 18, cursor: "pointer", padding: "4px 2px",
+      transition: "transform 0.2s",
+      transform: isExpanded ? "rotate(180deg)" : "rotate(0deg)",
+    }}>⌄</button>
+  </div>
+
+  {/* Mini week strip */}
+  <div style={{ display: "flex", gap: 4, padding: "0 14px 12px" }}>
+    {last7.map((d, i) => {
+      const done = habit.completedDates.includes(d);
+      const isToday = d === today;
+      const dow = parseDate(d).getDay();
+      return (
+        <button key={d} onClick={() => onToggle(habit.id, d)} style={{
+          flex: 1, display: "flex", flexDirection: "column",
+          alignItems: "center", gap: 3,
+          background: "none", border: "none", cursor: "pointer", padding: 0,
+        }}>
+          <span style={{ fontSize: 8, color: isToday ? color : T.muted, fontFamily: T.mono, letterSpacing: "0.04em" }}>
+            {DAY_INIT[dow]}
+          </span>
+          <div style={{
+            width: "100%", maxWidth: 28, height: 24, borderRadius: 6,
+            background: done ? color : T.surface,
+            border: isToday ? `1.5px solid ${color}` : `1.5px solid ${T.border}`,
+            display: "flex", alignItems: "center", justifyContent: "center",
+            fontSize: 10, color: done ? "#000" : T.dim,
+            transition: "all 0.15s",
+          }}>{done ? "✓" : ""}</div>
+        </button>
+      );
+    })}
+  </div>
+
+  {/* Expanded panel */}
+  {isExpanded && (
+    <div style={{
+      borderTop: `1px solid ${T.border}`,
+      padding: "16px 14px",
+      background: `${color}06`,
+    }}>
+      {/* Stats row */}
+      <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
+        <StatBadge label="Racha actual" value={`${streak}d`} color={color} />
+        <StatBadge label="Mejor racha" value={`${longest}d`} color={color} />
+        <StatBadge label="Total días" value={totalDone} color={color} />
+      </div>
+
+      {/* Weekly goal */}
+      <div style={{ marginBottom: 16 }}>
+        <WeeklyGoalRing pct={weekly.pct} done={weekly.done} goal={weekly.goal} color={color} />
+      </div>
+
+      {/* Bar chart */}
+      <div style={{ marginBottom: 16 }}>
+        <div style={{ fontSize: 10, color: T.muted, letterSpacing: "0.1em", textTransform: "uppercase", marginBottom: 8, fontFamily: T.mono }}>
+          Últimas 4 semanas
+        </div>
+        <BarChart dates={habit.completedDates} color={color} />
+      </div>
+
+      {/* Heatmap */}
+      <div style={{ marginBottom: 16 }}>
+        <div style={{ fontSize: 10, color: T.muted, letterSpacing: "0.1em", textTransform: "uppercase", marginBottom: 8, fontFamily: T.mono }}>
+          Mapa de actividad — 365 días
+        </div>
+        <HeatMap dates={habit.completedDates} color={color} />
+      </div>
+
+      {/* Actions */}
+      <div style={{ display: "flex", gap: 8 }}>
+        <button onClick={() => onEdit(habit)} style={{
+          flex: 1, padding: "9px", borderRadius: T.radius.sm,
+          border: `1px solid ${T.borderHi}`, background: "transparent",
+          color: T.text, fontSize: 12, cursor: "pointer", fontFamily: T.mono,
+        }}>✏️ Editar</button>
+        <button onClick={() => onDelete(habit.id)} style={{
+          flex: 1, padding: "9px", borderRadius: T.radius.sm,
+          border: `1px solid #ef444440`, background: "transparent",
+          color: "#ef4444", fontSize: 12, cursor: "pointer", fontFamily: T.mono,
+        }}>🗑 Eliminar</button>
+      </div>
+    </div>
+  )}
+</div>
+```
+
+);
+}
+
+function NotePanel({ notes, setNote }) {
+const today = todayKey();
+const [text, setText] = useState(notes[today] || “”);
+const [saved, setSaved] = useState(false);
+
+useEffect(() => { setText(notes[today] || “”); }, [today, notes]);
+
+const handleSave = () => {
+setNote(today, text);
+setSaved(true);
+setTimeout(() => setSaved(false), 2000);
+};
+
+const last7 = getLast7Days().reverse().slice(1);
+
+return (
+<div>
+<div style={{ fontSize: 10, color: T.muted, letterSpacing: “0.1em”, textTransform: “uppercase”, marginBottom: 10, fontFamily: T.mono }}>
+Nota de hoy — {new Date().toLocaleDateString(“es-ES”, { weekday: “long”, day: “numeric”, month: “long” })}
+</div>
+<textarea
+value={text}
+onChange={e => setText(e.target.value)}
+placeholder=”¿Cómo fue tu día? ¿Algo que celebrar o mejorar?”
+style={{
+width: “100%”, minHeight: 90, background: T.surface,
+border: `1px solid ${T.borderHi}`, borderRadius: T.radius.md,
+color: T.text, fontSize: 13, padding: “12px”,
+resize: “vertical”, outline: “none”, boxSizing: “border-box”,
+fontFamily: “‘Lora’, Georgia, serif”, lineHeight: 1.6,
+}}
+/>
+<div style={{ display: “flex”, justifyContent: “flex-end”, marginTop: 8 }}>
+<button onClick={handleSave} style={{
+padding: “8px 18px”, borderRadius: T.radius.sm,
+background: saved ? “#10d9a0” : T.surface,
+border: `1px solid ${saved ? "#10d9a0" : T.borderHi}`,
+color: saved ? “#000” : T.text, fontSize: 12,
+cursor: “pointer”, fontFamily: T.mono, transition: “all 0.2s”,
+}}>
+{saved ? “✓ Guardado” : “Guardar nota”}
+</button>
+</div>
+
+```
+  {/* Past notes */}
+  {last7.filter(d => notes[d]).length > 0 && (
+    <div style={{ marginTop: 16 }}>
+      <div style={{ fontSize: 10, color: T.muted, letterSpacing: "0.1em", textTransform: "uppercase", marginBottom: 8, fontFamily: T.mono }}>
+        Notas anteriores
+      </div>
+      {last7.filter(d => notes[d]).map(d => (
+        <div key={d} style={{
+          background: T.surface, borderRadius: T.radius.sm,
+          border: `1px solid ${T.border}`, padding: "10px 12px", marginBottom: 8,
+        }}>
+          <div style={{ fontSize: 10, color: T.muted, fontFamily: T.mono, marginBottom: 4 }}>
+            {parseDate(d).toLocaleDateString("es-ES", { weekday: "short", day: "numeric", month: "short" })}
+          </div>
+          <div style={{ fontSize: 13, color: T.text, fontFamily: "'Lora', Georgia, serif", lineHeight: 1.5 }}>
+            {notes[d]}
+          </div>
+        </div>
+      ))}
+    </div>
+  )}
+</div>
+```
+
+);
+}
+
+function HabitForm({ initial, onSave, onCancel }) {
+const [name, setName] = useState(initial?.name || “”);
+const [emoji, setEmoji] = useState(initial?.emoji || “🎯”);
+const [categoryId, setCategoryId] = useState(initial?.categoryId || “otros”);
+const [weeklyGoal, setWeeklyGoal] = useState(initial?.weeklyGoal || 5);
+
+const isValid = name.trim().length > 0;
+const cat = CATEGORIES.find(c => c.id === categoryId);
+
+return (
+<div>
+{/* Name */}
+<div style={{ marginBottom: 18 }}>
+<label style={{ display: “block”, fontSize: 10, color: cat?.color, letterSpacing: “0.12em”, textTransform: “uppercase”, marginBottom: 6, fontFamily: T.mono }}>
+Nombre del hábito
+</label>
+<input
+value={name} onChange={e => setName(e.target.value)}
+onKeyDown={e => e.key === “Enter” && isValid && onSave({ name, emoji, categoryId, weeklyGoal })}
+placeholder=“Ej: Leer 20 minutos”
+autoFocus
+style={{
+width: “100%”, background: T.surface,
+border: `1px solid ${T.borderHi}`, borderRadius: T.radius.md,
+padding: “11px 14px”, fontSize: 15, color: T.text,
+outline: “none”, boxSizing: “border-box”,
+fontFamily: T.font,
+}}
+/>
+</div>
+
+```
+  {/* Emoji */}
+  <div style={{ marginBottom: 18 }}>
+    <label style={{ display: "block", fontSize: 10, color: cat?.color, letterSpacing: "0.12em", textTransform: "uppercase", marginBottom: 8, fontFamily: T.mono }}>
+      Ícono
+    </label>
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+      {EMOJIS.map(e => (
+        <button key={e} onClick={() => setEmoji(e)} style={{
+          width: 38, height: 38, borderRadius: T.radius.sm,
+          border: `2px solid ${emoji === e ? cat?.color : T.border}`,
+          background: emoji === e ? `${cat?.color}20` : T.surface,
+          fontSize: 18, cursor: "pointer",
+          display: "flex", alignItems: "center", justifyContent: "center",
+          transition: "all 0.15s",
+        }}>{e}</button>
+      ))}
+    </div>
+  </div>
+
+  {/* Category */}
+  <div style={{ marginBottom: 18 }}>
+    <label style={{ display: "block", fontSize: 10, color: cat?.color, letterSpacing: "0.12em", textTransform: "uppercase", marginBottom: 8, fontFamily: T.mono }}>
+      Categoría
+    </label>
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+      {CATEGORIES.map(c => (
+        <button key={c.id} onClick={() => setCategoryId(c.id)} style={{
+          padding: "6px 12px", borderRadius: 99,
+          border: `1.5px solid ${categoryId === c.id ? c.color : T.border}`,
+          background: categoryId === c.id ? `${c.color}20` : T.surface,
+          color: categoryId === c.id ? c.color : T.muted,
+          fontSize: 12, cursor: "pointer", fontFamily: T.mono,
+          transition: "all 0.15s",
+        }}>
+          {c.icon} {c.label}
+        </button>
+      ))}
+    </div>
+  </div>
+
+  {/* Weekly goal */}
+  <div style={{ marginBottom: 24 }}>
+    <label style={{ display: "block", fontSize: 10, color: cat?.color, letterSpacing: "0.12em", textTransform: "uppercase", marginBottom: 8, fontFamily: T.mono }}>
+      Meta semanal — {weeklyGoal} días/semana
+    </label>
+    <div style={{ display: "flex", gap: 6 }}>
+      {[1,2,3,4,5,6,7].map(n => (
+        <button key={n} onClick={() => setWeeklyGoal(n)} style={{
+          flex: 1, padding: "8px 0", borderRadius: T.radius.sm,
+          border: `1.5px solid ${weeklyGoal === n ? cat?.color : T.border}`,
+          background: weeklyGoal >= n ? `${cat?.color}25` : T.surface,
+          color: weeklyGoal >= n ? cat?.color : T.muted,
+          fontSize: 12, cursor: "pointer", fontFamily: T.mono,
+          fontWeight: weeklyGoal === n ? "bold" : "normal",
+          transition: "all 0.15s",
+        }}>{n}</button>
+      ))}
+    </div>
+  </div>
+
+  <div style={{ display: "flex", gap: 10 }}>
+    <button onClick={onCancel} style={{
+      flex: 1, padding: "12px", borderRadius: T.radius.md,
+      border: `1px solid ${T.borderHi}`, background: "transparent",
+      color: T.muted, fontSize: 13, cursor: "pointer", fontFamily: T.mono,
+    }}>Cancelar</button>
+    <button onClick={() => isValid && onSave({ name, emoji, categoryId, weeklyGoal })} style={{
+      flex: 2, padding: "12px", borderRadius: T.radius.md,
+      border: "none", background: isValid ? cat?.color : T.dim,
+      color: isValid ? "#000" : T.muted, fontSize: 13,
+      cursor: isValid ? "pointer" : "not-allowed", fontFamily: T.mono,
+      fontWeight: "bold", transition: "all 0.2s",
+    }}>
+      {initial ? "Guardar cambios" : "Crear hábito"}
+    </button>
+  </div>
+</div>
+```
+
+);
+}
+
+function BottomSheet({ open, onClose, title, children }) {
+if (!open) return null;
+return (
+<div style={{
+position: “fixed”, inset: 0, zIndex: 200,
+background: “rgba(0,0,0,0.7)”, backdropFilter: “blur(8px)”,
+display: “flex”, alignItems: “flex-end”, justifyContent: “center”,
+}} onClick={e => e.target === e.currentTarget && onClose()}>
+<div style={{
+background: T.card, borderRadius: `${T.radius.xl}px ${T.radius.xl}px 0 0`,
+padding: “24px 20px 40px”, width: “100%”, maxWidth: 500,
+border: `1px solid ${T.borderHi}`, borderBottom: “none”,
+maxHeight: “90vh”, overflowY: “auto”,
+}}>
+<div style={{ display: “flex”, justifyContent: “space-between”, alignItems: “center”, marginBottom: 20 }}>
+<h2 style={{ margin: 0, fontSize: 18, fontFamily: T.font, color: T.text }}>{title}</h2>
+<button onClick={onClose} style={{ background: “none”, border: “none”, color: T.muted, fontSize: 20, cursor: “pointer” }}>✕</button>
+</div>
+{children}
+</div>
+</div>
+);
+}
+
+// ─────────────────────────────────────────────
+// DASHBOARD — Overview screen
+// ─────────────────────────────────────────────
+function Dashboard({ habits }) {
+const today = todayKey();
+const totalHabits = habits.length;
+const doneToday = habits.filter(h => h.completedDates.includes(today)).length;
+const pct = totalHabits ? Math.round((doneToday / totalHabits) * 100) : 0;
+
+const allStreak = useMemo(() => {
+if (!habits.length) return 0;
+return Math.min(…habits.map(h => computeStreak(h.completedDates)));
+}, [habits]);
+
+const catStats = useMemo(() => {
+return CATEGORIES.map(cat => {
+const hs = habits.filter(h => h.categoryId === cat.id);
+const done = hs.filter(h => h.completedDates.includes(today)).length;
+return { …cat, total: hs.length, done };
+}).filter(c => c.total > 0);
+}, [habits, today]);
+
+return (
+<div style={{ padding: “0 16px 16px” }}>
+{/* Overall progress card */}
+<div style={{
+borderRadius: T.radius.lg, background: T.card,
+border: `1px solid ${T.border}`, padding: “18px”,
+marginBottom: 14,
+}}>
+<div style={{ display: “flex”, justifyContent: “space-between”, alignItems: “flex-start”, marginBottom: 14 }}>
+<div>
+<div style={{ fontSize: 11, color: T.muted, letterSpacing: “0.1em”, textTransform: “uppercase”, fontFamily: T.mono }}>
+Progreso de hoy
+</div>
+<div style={{ fontSize: 32, fontWeight: “bold”, fontFamily: T.font, color: T.text, marginTop: 2 }}>
+{doneToday}<span style={{ fontSize: 18, color: T.muted }}>/{totalHabits}</span>
+</div>
+</div>
+<div style={{
+width: 60, height: 60, borderRadius: “50%”,
+background: `conic-gradient(#10d9a0 ${pct * 3.6}deg, ${T.dim} 0deg)`,
+display: “flex”, alignItems: “center”, justifyContent: “center”,
+}}>
+<div style={{
+width: 46, height: 46, borderRadius: “50%”,
+background: T.card, display: “flex”, alignItems: “center”, justifyContent: “center”,
+fontSize: 12, fontWeight: “bold”, color: “#10d9a0”, fontFamily: T.mono,
+}}>{pct}%</div>
+</div>
+</div>
+
+```
+    {/* Progress bar */}
+    <div style={{ height: 5, borderRadius: 99, background: T.dim, overflow: "hidden" }}>
+      <div style={{
+        height: "100%", borderRadius: 99,
+        width: `${pct}%`,
+        background: "linear-gradient(90deg, #10d9a0, #6ee7f7)",
+        transition: "width 0.6s cubic-bezier(.4,0,.2,1)",
+        boxShadow: "0 0 10px #10d9a080",
+      }} />
+    </div>
+
+    {allStreak > 0 && (
+      <div style={{ marginTop: 12, fontSize: 12, color: "#fbbf24", fontFamily: T.mono }}>
+        🔥 Racha global mínima: {allStreak} días consecutivos
+      </div>
+    )}
+  </div>
+
+  {/* Category breakdown */}
+  {catStats.length > 0 && (
+    <div style={{
+      borderRadius: T.radius.lg, background: T.card,
+      border: `1px solid ${T.border}`, padding: "16px",
+    }}>
+      <div style={{ fontSize: 10, color: T.muted, letterSpacing: "0.1em", textTransform: "uppercase", marginBottom: 12, fontFamily: T.mono }}>
+        Por categoría
+      </div>
+      {catStats.map(cat => (
+        <div key={cat.id} style={{ marginBottom: 10 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+            <span style={{ fontSize: 12, color: T.text, fontFamily: T.mono }}>{cat.icon} {cat.label}</span>
+            <span style={{ fontSize: 12, color: cat.color, fontFamily: T.mono }}>{cat.done}/{cat.total}</span>
+          </div>
+          <div style={{ height: 4, borderRadius: 99, background: T.dim }}>
+            <div style={{
+              height: "100%", borderRadius: 99,
+              width: `${cat.total ? (cat.done / cat.total) * 100 : 0}%`,
+              background: cat.color, transition: "width 0.4s",
+            }} />
+          </div>
+        </div>
+      ))}
+    </div>
+  )}
+</div>
+```
+
+);
+}
+
+// ─────────────────────────────────────────────
+// ROOT APPLICATION
+// ─────────────────────────────────────────────
+export default function App() {
+const { state, addHabit, deleteHabit, updateHabit, toggleDate, setNote } = useHabitStore();
+const [tab, setTab] = useState(“habits”);   // “habits” | “dashboard” | “notes”
+const [sheetMode, setSheetMode] = useState(null); // null | “add” | “edit”
+const [editTarget, setEditTarget] = useState(null);
+const [expandedId, setExpandedId] = useState(null);
+const [filterCat, setFilterCat] = useState(“all”);
+const [confirmDelete, setConfirmDelete] = useState(null);
+
+const habits = state.habits;
+const notes  = state.notes;
+
+const filtered = useMemo(() => {
+if (filterCat === “all”) return habits;
+return habits.filter(h => h.categoryId === filterCat);
+}, [habits, filterCat]);
+
+const usedCats = useMemo(() => {
+const ids = new Set(habits.map(h => h.categoryId));
+return CATEGORIES.filter(c => ids.has(c.id));
+}, [habits]);
+
+const handleSave = (data) => {
+if (sheetMode === “add”) addHabit(data);
+else if (sheetMode === “edit” && editTarget) updateHabit(editTarget.id, data);
+setSheetMode(null);
+setEditTarget(null);
+};
+
+const handleEdit = (habit) => {
+setEditTarget(habit);
+setSheetMode(“edit”);
+};
+
+const handleDelete = (id) => setConfirmDelete(id);
+const confirmDel = () => { if (confirmDelete) deleteHabit(confirmDelete); setConfirmDelete(null); };
+
+const today = new Date();
+const TABS = [
+{ id: “habits”,    icon: “◈”, label: “Hábitos” },
+{ id: “dashboard”, icon: “◉”, label: “Resumen” },
+{ id: “notes”,     icon: “◎”, label: “Notas” },
+];
+
+return (
+<div style={{
+minHeight: “100vh”, background: T.bg, color: T.text,
+fontFamily: T.font,
+maxWidth: 500, margin: “0 auto”,
+position: “relative”,
+}}>
+{/* Google Fonts */}
+<style>{`@import url('https://fonts.googleapis.com/css2?family=DM+Serif+Display&family=JetBrains+Mono:wght@400;700&family=Lora&display=swap'); * { box-sizing: border-box; } ::-webkit-scrollbar { width: 4px; } ::-webkit-scrollbar-track { background: transparent; } ::-webkit-scrollbar-thumb { background: #2d3748; border-radius: 4px; } textarea:focus, input:focus { box-shadow: 0 0 0 2px rgba(16,217,160,0.25); }`}</style>
+
+```
+  {/* ── HEADER ── */}
+  <div style={{
+    padding: "36px 20px 16px",
+    background: `linear-gradient(180deg, ${T.surface} 0%, transparent 100%)`,
+    position: "sticky", top: 0, zIndex: 50,
+    backdropFilter: "blur(16px)",
+    borderBottom: `1px solid ${T.border}`,
+  }}>
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+      <div>
+        <div style={{ fontSize: 10, color: T.muted, letterSpacing: "0.2em", textTransform: "uppercase", fontFamily: T.mono, marginBottom: 4 }}>
+          {today.toLocaleDateString("es-ES", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}
+        </div>
+        <h1 style={{ margin: 0, fontSize: 26, fontFamily: T.font, letterSpacing: "-0.5px", color: T.text, lineHeight: 1.1 }}>
+          Habit Tracker
+        </h1>
+      </div>
+      {tab === "habits" && (
+        <button onClick={() => setSheetMode("add")} style={{
+          width: 42, height: 42, borderRadius: T.radius.md,
+          background: "linear-gradient(135deg, #10d9a0, #059669)",
+          border: "none", color: "#000", fontSize: 22,
+          cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center",
+          boxShadow: "0 4px 16px rgba(16,217,160,0.35)", fontWeight: "bold",
+        }}>+</button>
+      )}
+    </div>
+  </div>
+
+  {/* ── CONTENT ── */}
+  <div style={{ paddingBottom: 80 }}>
+
+    {/* HABITS TAB */}
+    {tab === "habits" && (
+      <div style={{ padding: "14px 16px 0" }}>
+        {/* Category filter */}
+        {usedCats.length > 1 && (
+          <div style={{ display: "flex", gap: 6, marginBottom: 14, overflowX: "auto", paddingBottom: 2 }}>
+            <button onClick={() => setFilterCat("all")} style={{
+              padding: "5px 12px", borderRadius: 99, fontSize: 11,
+              border: `1.5px solid ${filterCat === "all" ? "#10d9a0" : T.border}`,
+              background: filterCat === "all" ? "#10d9a020" : T.surface,
+              color: filterCat === "all" ? "#10d9a0" : T.muted,
+              cursor: "pointer", whiteSpace: "nowrap", fontFamily: T.mono,
+            }}>Todos</button>
+            {usedCats.map(c => (
+              <button key={c.id} onClick={() => setFilterCat(c.id)} style={{
+                padding: "5px 12px", borderRadius: 99, fontSize: 11,
+                border: `1.5px solid ${filterCat === c.id ? c.color : T.border}`,
+                background: filterCat === c.id ? `${c.color}20` : T.surface,
+                color: filterCat === c.id ? c.color : T.muted,
+                cursor: "pointer", whiteSpace: "nowrap", fontFamily: T.mono,
+              }}>{c.icon} {c.label}</button>
+            ))}
+          </div>
+        )}
+
+        {filtered.length === 0 && (
+          <div style={{ textAlign: "center", padding: "64px 20px", color: T.muted }}>
+            <div style={{ fontSize: 48, marginBottom: 14 }}>🌱</div>
+            <div style={{ fontSize: 16, color: "#4a5568", marginBottom: 6, fontFamily: T.font }}>
+              {habits.length === 0 ? "Sin hábitos aún" : "Sin hábitos en esta categoría"}
+            </div>
+            <div style={{ fontSize: 12, color: T.dim, fontFamily: T.mono }}>
+              {habits.length === 0 ? "Pulsa + para crear tu primer hábito" : "Selecciona otra categoría"}
+            </div>
+          </div>
+        )}
+
+        {filtered.map(h => (
+          <HabitCard
+            key={h.id}
+            habit={h}
+            onToggle={toggleDate}
+            onDelete={handleDelete}
+            onEdit={handleEdit}
+            expandedId={expandedId}
+            setExpandedId={setExpandedId}
+          />
+        ))}
+      </div>
+    )}
+
+    {/* DASHBOARD TAB */}
+    {tab === "dashboard" && (
+      habits.length === 0
+        ? <div style={{ textAlign: "center", padding: "80px 20px", color: T.muted, fontFamily: T.mono, fontSize: 13 }}>
+            Crea hábitos para ver el resumen
+          </div>
+        : <Dashboard habits={habits} />
+    )}
+
+    {/* NOTES TAB */}
+    {tab === "notes" && (
+      <div style={{ padding: "16px" }}>
+        <NotePanel notes={notes} setNote={setNote} />
+      </div>
+    )}
+  </div>
+
+  {/* ── BOTTOM NAV ── */}
+  <div style={{
+    position: "fixed", bottom: 0, left: "50%", transform: "translateX(-50%)",
+    width: "100%", maxWidth: 500,
+    background: T.surface, borderTop: `1px solid ${T.border}`,
+    display: "flex", padding: "10px 0 20px",
+    zIndex: 100,
+  }}>
+    {TABS.map(t => (
+      <button key={t.id} onClick={() => setTab(t.id)} style={{
+        flex: 1, display: "flex", flexDirection: "column",
+        alignItems: "center", gap: 4,
+        background: "none", border: "none", cursor: "pointer", padding: "4px 0",
+      }}>
+        <span style={{
+          fontSize: 18, color: tab === t.id ? "#10d9a0" : T.muted,
+          transition: "color 0.2s",
+        }}>{t.icon}</span>
+        <span style={{
+          fontSize: 9, letterSpacing: "0.1em", textTransform: "uppercase",
+          color: tab === t.id ? "#10d9a0" : T.muted,
+          fontFamily: T.mono, transition: "color 0.2s",
+        }}>{t.label}</span>
+      </button>
+    ))}
+  </div>
+
+  {/* ── BOTTOM SHEET — Add/Edit ── */}
+  <BottomSheet
+    open={sheetMode !== null}
+    onClose={() => { setSheetMode(null); setEditTarget(null); }}
+    title={sheetMode === "add" ? "Nuevo hábito" : "Editar hábito"}
+  >
+    <HabitForm
+      initial={editTarget}
+      onSave={handleSave}
+      onCancel={() => { setSheetMode(null); setEditTarget(null); }}
+    />
+  </BottomSheet>
+
+  {/* ── CONFIRM DELETE ── */}
+  {confirmDelete && (
+    <div style={{
+      position: "fixed", inset: 0, zIndex: 300,
+      background: "rgba(0,0,0,0.8)", display: "flex",
+      alignItems: "center", justifyContent: "center", padding: 24,
+    }}>
+      <div style={{
+        background: T.card, borderRadius: T.radius.lg,
+        padding: 28, maxWidth: 320, width: "100%",
+        border: `1px solid ${T.borderHi}`, textAlign: "center",
+      }}>
+        <div style={{ fontSize: 36, marginBottom: 12 }}>⚠️</div>
+        <h3 style={{ margin: "0 0 8px", fontFamily: T.font, fontSize: 18 }}>¿Eliminar hábito?</h3>
+        <p style={{ color: T.muted, fontSize: 13, margin: "0 0 24px", fontFamily: T.mono }}>
+          Se perderá todo el historial y estadísticas. Esta acción no se puede deshacer.
+        </p>
+        <div style={{ display: "flex", gap: 10 }}>
+          <button onClick={() => setConfirmDelete(null)} style={{
+            flex: 1, padding: "11px", borderRadius: T.radius.md,
+            border: `1px solid ${T.borderHi}`, background: "transparent",
+            color: T.muted, fontSize: 13, cursor: "pointer", fontFamily: T.mono,
+          }}>Cancelar</button>
+          <button onClick={confirmDel} style={{
+            flex: 1, padding: "11px", borderRadius: T.radius.md,
+            border: "none", background: "#ef4444",
+            color: "#fff", fontSize: 13, cursor: "pointer",
+            fontFamily: T.mono, fontWeight: "bold",
+          }}>Eliminar</button>
+        </div>
+      </div>
+    </div>
+  )}
+</div>
+```
+
+);
+}
